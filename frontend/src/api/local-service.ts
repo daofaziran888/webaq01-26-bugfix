@@ -1,10 +1,18 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import { allRows, freshRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
-import { domainFor } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+
+// 同一页面内的动作串行执行，避免两个请求在「读-改-写」之间交错。
+let writeChain: Promise<unknown> = Promise.resolve()
+
+function serializeWrite<T>(task: () => T): Promise<T> {
+  const run = writeChain.then(task, task)
+  writeChain = run.catch(() => undefined)
+  return run
+}
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -29,54 +37,64 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
   return { items: matched, total: matched.length, page: 1, size: matched.length }
 }
 
-export function createEntry(key: string, values: Record<string, string>): ActionResult {
+/** 登记新记录；写入前先取回浏览器里的最新数据，跨页签也不会覆盖或重号。 */
+export async function createEntry(key: string, values: Record<string, string>): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
+  const missing = (meta.validate ?? ((v) => meta.fields.slice(0, 3).filter((f) => !v[f]?.trim())))(values)
   if (missing.length) {
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
   }
-  const rows = listRows(key)
-  const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
-  const entry: EntryRow = {
-    id,
-    ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
-    status: meta.statuses[0],
-    pending: true,
-    abnormal: false,
-  }
-  saveRows(key, [...rows, entry])
-  return { ok: true, message: `${meta.entity}已登记` }
+  return serializeWrite(() => {
+    const rows = freshRows(key)
+    const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
+    const entry: EntryRow = {
+      id,
+      ...Object.fromEntries(meta.fields.map((field) => [field, values[field]?.trim() ?? ''])),
+      status: meta.statuses[0],
+      pending: true,
+      abnormal: false,
+    }
+    saveRows(key, [...rows, entry])
+    return { ok: true, message: `${meta.entity}已登记` }
+  })
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+/** 执行状态流转；读-改-写基于最新持久化数据，避免另一页签的改动被旧缓存覆盖。 */
+export async function runAction(key: string, id: number, action: string): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const target = meta.actionTargets[action]
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
-  const rows = listRows(key)
-  const index = rows.findIndex((row) => Number(row.id) === id)
-  if (index < 0) {
-    return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
-  }
-  const hold = meta.hold
-  if (hold && action === hold.action) {
-    const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
-      return { ok: false, message: hold.message }
+  return serializeWrite(() => {
+    const rows = freshRows(key)
+    const index = rows.findIndex((row) => Number(row.id) === id)
+    if (index < 0) {
+      return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
     }
-  }
-  const lastStatus = meta.statuses[meta.statuses.length - 1]
-  const updated: EntryRow = {
-    ...rows[index],
-    status: target,
-    pending: target !== lastStatus && target !== '已确认',
-    abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
-  }
-  const next = [...rows]
-  next[index] = updated
-  saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+    const hold = meta.hold
+    if (hold && action === hold.action) {
+      const link = rows[index][hold.match_field]
+      if (!link || freshRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
+        return { ok: false, message: hold.message }
+      }
+    }
+    const rejection = meta.guard?.(rows[index], action)
+    if (rejection) {
+      return { ok: false, message: rejection }
+    }
+    const lastStatus = meta.statuses[meta.statuses.length - 1]
+    const updated: EntryRow = {
+      ...rows[index],
+      status: target,
+      pending: target !== lastStatus && target !== '已确认',
+      abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+    }
+    const next = [...rows]
+    next[index] = updated
+    saveRows(key, next)
+    return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  })
 }
 
 export function resetModule(key: string): PageResult {

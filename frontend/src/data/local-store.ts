@@ -41,11 +41,24 @@ export function listRows(key: string): EntryRow[] {
 }
 
 export function saveRows(key: string, rows: EntryRow[]): void {
-  const next = { ...allRows(), [key]: rows }
+  // 每次写入前先取回浏览器里的最新数据，避免另一个页签的改动被当前页签的旧缓存覆盖。
+  const latest = readStorage()
+  const next = { ...latest, [key]: rows }
   cache = next
   if (typeof window !== 'undefined' && window.localStorage) {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
   }
+}
+
+/** 绕过内存缓存直接读取某个模块的最新记录，供跨页签去重使用。 */
+export function freshRows(key: string): EntryRow[] {
+  return readStorage()[key] ?? []
+}
+
+if (typeof window !== 'undefined' && window.localStorage) {
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEY) cache = null
+  })
 }
 
 export function resetRows(key: string): EntryRow[] {

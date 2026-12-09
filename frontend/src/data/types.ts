@@ -19,6 +19,10 @@ export type ModuleMeta = {
   actionTargets: Record<string, string>
   hold?: { action: string; source: string; match_field: string; source_status: string; message: string } | null
   metrics: string[]
+  /** 模块自带的字段校验；缺省时按「前三个字段必填」处理。 */
+  validate?: (values: Record<string, string>) => string[]
+  /** 动作前置校验；返回字符串即为拒绝原因。 */
+  guard?: (row: EntryRow, action: string) => string | null
 }
 
 export type PageResult = {
